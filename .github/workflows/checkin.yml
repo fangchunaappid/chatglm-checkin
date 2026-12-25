@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       force_push:
-        description: "强制推送飞书（忽略「全部成功不推送」策略）"
+        description: "保留兼容：手动运行已总是推送飞书，此项不再需要"
         type: boolean
         default: false
 
@@ -79,7 +79,9 @@ jobs:
           CHATGLM_REFRESH_TOKEN: ${{ secrets.CHATGLM_REFRESH_TOKEN }}
           CHATGLM_DEVICE_ID: ${{ secrets.CHATGLM_DEVICE_ID }}
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
-          CHATGLM_NOTIFY_POLICY: ${{ inputs.force_push && 'always' || 'fail-only' }}
+          # 成功也推送：00:05 外部触发(cron-job.org)与手动运行按 always 推；
+          # GitHub 自带兜底 cron 只在失败/跳过时推，避免一天收到多条重复推送
+          CHATGLM_NOTIFY_POLICY: ${{ (github.event_name == 'workflow_dispatch' || inputs.force_push) && 'always' || 'fail-only' }}
           CHATGLM_STATE_FILE: .chatglm-cache/chatglm_state.json
           CHATGLM_ROTATED_FILE: .chatglm-cache/chatglm_rotated.json
         run: |
