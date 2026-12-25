@@ -1,0 +1,135 @@
+name: ChatGLM Daily Checkin
+
+on:
+  schedule:
+    # 与上游一致的 6 档密集排班：GitHub 免费版调度延迟随机（可达数小时），
+    # 只要任意一档被准时调度到即达成目标；脚本幂等，重复触发只返回「已领取」。
+    #   UTC 00:10 / 04:10 / 08:10 / 12:10 / 16:10 / 20:10
+    #   对应北京 08:10 / 12:10 / 16:10 / 20:10 / 00:10 / 04:10
+    - cron: "10 0 * * *"
+    - cron: "10 4 * * *"
+    - cron: "10 8 * * *"
+    - cron: "10 12 * * *"
+    - cron: "10 16 * * *"
+    - cron: "10 20 * * *"
+  workflow_dispatch:
+    inputs:
+      force_push:
+        description: "强制推送飞书（忽略「全部成功不推送」策略）"
+        type: boolean
+        default: false
+
+# 串行锁：六档 cron 与手动触发不重叠双跑，避免同一账号并发续期导致 refresh token 互踩
+concurrency:
+  group: chatglm-checkin
+  cancel-in-progress: false
+
+permissions:
+  # 写权限仅用于文末 keepalive：公共仓库 60 天无提交会被 GitHub 自动停用定时任务
+  contents: write
+
+env:
+  TZ: Asia/Shanghai
+  # 加密凭据缓存的密钥：refresh_token 每次续期都会轮换，需要跨运行保存最新值
+  CHATGLM_CACHE_KEY: ${{ secrets.CHATGLM_CACHE_KEY }}
+
+jobs:
+  checkin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: pip install -r requirements.txt
+
+      # ── 续期后的 token 加密缓存：恢复 → 解密 → 签到 → 加密 → 保存 ──
+      - name: Restore encrypted token cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .chatglm-cache/state.tar.enc
+          key: chatglm-state-v1-${{ github.run_id }}
+          restore-keys: |
+            chatglm-state-v1-
+
+      - name: Decrypt token cache
+        if: ${{ hashFiles('.chatglm-cache/state.tar.enc') != '' }}
+        run: |
+          if [ -z "$CHATGLM_CACHE_KEY" ]; then
+            echo "::error::存在加密缓存但缺少 CHATGLM_CACHE_KEY，无法解密——请在仓库 Secrets 添加"
+            exit 1
+          fi
+          mkdir -p .chatglm-cache
+          openssl enc -d -aes-256-cbc -pbkdf2 -salt -pass env:CHATGLM_CACHE_KEY \
+            -in .chatglm-cache/state.tar.enc -out "$RUNNER_TEMP/state.tar"
+          tar -xf "$RUNNER_TEMP/state.tar" -C .chatglm-cache
+          rm -f "$RUNNER_TEMP/state.tar"
+
+      - name: Run checkin
+        env:
+          CHATGLM_TOKEN: ${{ secrets.CHATGLM_TOKEN }}
+          CHATGLM_REFRESH_TOKEN: ${{ secrets.CHATGLM_REFRESH_TOKEN }}
+          CHATGLM_DEVICE_ID: ${{ secrets.CHATGLM_DEVICE_ID }}
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          CHATGLM_NOTIFY_POLICY: ${{ inputs.force_push && 'always' || 'fail-only' }}
+          CHATGLM_STATE_FILE: .chatglm-cache/chatglm_state.json
+          CHATGLM_ROTATED_FILE: .chatglm-cache/chatglm_rotated.json
+        run: |
+          set -o pipefail
+          python chatglm_daily.py | tee chatglm-report.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=ChatGLM Daily::Sign-in failed (rc=$rc); check token expiry and rotated cache."
+          fi
+          exit "$rc"
+
+      # 续期可能先成功、后续请求才失败：只要运行过就保存，避免轮换后的 token 丢失
+      - name: Encrypt token cache
+        if: ${{ always() && env.CHATGLM_CACHE_KEY != '' }}
+        run: |
+          if [ -d .chatglm-cache ] && [ -n "$(ls -A .chatglm-cache 2>/dev/null)" ]; then
+            tar -cf "$RUNNER_TEMP/state.tar" -C .chatglm-cache .
+            openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:CHATGLM_CACHE_KEY \
+              -in "$RUNNER_TEMP/state.tar" -out .chatglm-cache/state.tar.enc
+            rm -f "$RUNNER_TEMP/state.tar"
+          fi
+
+      - name: Save encrypted token cache
+        if: ${{ always() && env.CHATGLM_CACHE_KEY != '' && hashFiles('.chatglm-cache/state.tar.enc') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .chatglm-cache/state.tar.enc
+          key: chatglm-state-v1-${{ github.run_id }}
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chatglm-report-${{ github.run_id }}
+          path: chatglm-report.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      # GitHub 会停用「60 天无提交」公共仓库的定时任务；距上次提交 ≥50 天就补一个空提交续命
+      - name: Keepalive（防 60 天无提交被停用）
+        if: ${{ always() }}
+        run: |
+          days=$(( ( $(date +%s) - $(git log -1 --format=%ct) ) / 86400 ))
+          echo "上次提交距今 ${days} 天"
+          if [ "$days" -ge 50 ]; then
+            git config user.name  "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            date -u +%Y-%m-%dT%H:%M:%SZ > .keepalive
+            git add .keepalive
+            git commit -m "chore: keepalive（防定时任务因 60 天无提交被停用）"
+            git push
+            echo "✅ 已补空提交，60 天计时器重置"
+          else
+            echo "⏳ 距 60 天阈值还剩 $(( 60 - days )) 天，无需处理"
+          fi

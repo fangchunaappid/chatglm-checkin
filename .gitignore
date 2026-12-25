@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+chatglm_state.json
+chatglm_rotated.json
+.chatglm-cache/
+*.log
