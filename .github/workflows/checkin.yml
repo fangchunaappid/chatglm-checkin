@@ -73,6 +73,8 @@ jobs:
 
       - name: Run checkin
         env:
+          # 多账号走 CHATGLM_ACCOUNTS（每行：备注|access|refresh|device）；单账号变量留作兼容
+          CHATGLM_ACCOUNTS: ${{ secrets.CHATGLM_ACCOUNTS }}
           CHATGLM_TOKEN: ${{ secrets.CHATGLM_TOKEN }}
           CHATGLM_REFRESH_TOKEN: ${{ secrets.CHATGLM_REFRESH_TOKEN }}
           CHATGLM_DEVICE_ID: ${{ secrets.CHATGLM_DEVICE_ID }}
